@@ -189,11 +189,12 @@ class Companion:
         self.model = model
         self.clock = clock
         self.lock = threading.RLock()
+        self.receive_lock = threading.RLock()
 
     def receive(self, chat, text, event=None):
         event = event or str(uuid4())
-        with self.lock:
-            with store.connect(self.path, write=True) as db:
+        with self.receive_lock:
+            with self.lock, store.connect(self.path, write=True) as db:
                 if db.execute("SELECT 1 FROM outbox WHERE id=?", (event,)).fetchone():
                     return
                 now = self.clock()
@@ -242,10 +243,10 @@ class Companion:
             try:
                 result = self.model(messages)
             except providers.ProviderError as exc:
-                with store.connect(self.path, write=True) as db:
+                with self.lock, store.connect(self.path, write=True) as db:
                     store.enqueue(db, event, chat, str(exc))
                 return
-            with store.connect(self.path, write=True) as db:
+            with self.lock, store.connect(self.path, write=True) as db:
                 reply = result["reply"].strip()
                 action = result.get("action")
                 changed = None

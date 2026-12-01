@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -135,6 +136,96 @@ class ConversationTests(unittest.TestCase):
         self.now += 31
         self.deliver()
         self.assertEqual([m[1] for m in self.sent], ["真的？", "太棒了。"])
+
+    def test_reminder_is_delivered_while_model_reply_is_pending(self):
+        self.say("/remind 2030-08-08T10:00 | 到点提醒")
+        entered, release, delivered = Event(), Event(), Event()
+
+        def model(_):
+            entered.set()
+            release.wait()
+            return {"reply": "回复完成"}
+
+        def send(*message):
+            self.sent.append(message)
+            if message[1] == "到点提醒":
+                delivered.set()
+
+        self.app.model = model
+        receiver = Thread(target=self.app.receive, args=(self.chat, "你好"))
+        delivery = Thread(target=tick, args=(self.app, "local", send))
+        receiver.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            self.now = instant(8, 10)
+            delivery.start()
+            self.assertTrue(delivered.wait(3), "Reminder waited for the model reply")
+        finally:
+            release.set()
+            receiver.join(5)
+            if delivery.ident is not None:
+                delivery.join(5)
+        self.assertFalse(receiver.is_alive())
+        self.assertFalse(delivery.is_alive())
+        self.deliver()
+        self.assertEqual([m[1] for m in self.sent].count("到点提醒"), 1)
+        self.assertEqual(self.sent[-1][1], "回复完成")
+
+    def test_feishu_reminder_is_delivered_while_inbox_model_is_pending(self):
+        chat = "feishu:room"
+        self.app.receive(chat, "/remind 2030-08-08T10:00 | 到点提醒")
+        tick(self.app, "feishu", Mock())
+        with store.connect(self.app.path, write=True) as db:
+            db.execute("INSERT INTO inbox VALUES(?,?,?)", ("incoming", chat, "你好"))
+        entered, release, delivered = Event(), Event(), Event()
+        threads = []
+
+        def model(_):
+            entered.set()
+            release.wait()
+            return {"reply": "回复完成"}
+
+        def send(*message):
+            if message[1] == "到点提醒":
+                delivered.set()
+
+        def thread_factory(*args, **kwargs):
+            thread = Thread(*args, **kwargs)
+            threads.append(thread)
+            return thread
+
+        def connected():
+            self.assertTrue(entered.wait(5))
+            self.now = instant(8, 10)
+            self.assertTrue(
+                delivered.wait(5), "Feishu delivery waited for inbox processing"
+            )
+
+        sdk = Mock()
+        sdk.ws.Client.return_value.start.side_effect = connected
+        self.app.model = model
+        try:
+            with (
+                patch.dict("sys.modules", {"lark_oapi": sdk}),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "EVYNI_FEISHU_APP_ID": "test-app",
+                        "EVYNI_FEISHU_APP_SECRET": "test-secret",
+                        "EVYNI_FEISHU_OWNER_OPEN_ID": "test-owner",
+                    },
+                ),
+                patch("evyni.feishu.sender", return_value=send),
+                patch("evyni.feishu.Thread", side_effect=thread_factory),
+            ):
+                feishu.run(self.app)
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        with store.connect(self.app.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM job").fetchone()[0], "sent")
 
     def test_checkin_waits_for_quiet_and_current_chat(self):
         self.say("/initiative on")
