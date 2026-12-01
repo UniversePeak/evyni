@@ -114,7 +114,9 @@ def command(db, chat, text, now):
         )
     if cmd == "/agenda":
         rows = db.execute(
-            "SELECT * FROM job WHERE chat=? ORDER BY due DESC LIMIT 40", (chat,)
+            "SELECT * FROM job WHERE chat=? ORDER BY (state='pending') DESC, "
+            "CASE WHEN state='pending' THEN due END ASC, due DESC LIMIT 40",
+            (chat,),
         )
         return (
             "\n".join(
