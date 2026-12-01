@@ -73,6 +73,29 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual([m[1] for m in self.sent], ["面试聊得怎么样？"])
         self.assertIn("sent", self.say("/agenda"))
 
+    def test_agenda_keeps_pending_jobs_visible_before_recent_history(self):
+        self.say("/status")
+        with store.connect(self.app.path, write=True) as db:
+            for i in range(45):
+                job_id = store.schedule(
+                    db, self.chat, "remind", self.now - i - 1, f"history-{i:02d}", "test"
+                )
+                db.execute("UPDATE job SET state='sent' WHERE id=?", (job_id,))
+            store.schedule(db, self.chat, "remind", self.now + 120, "upcoming", "test")
+            store.schedule(db, self.chat, "remind", self.now - 120, "overdue", "test")
+            store.schedule(db, "local:other", "remind", self.now, "other-chat", "test")
+        # Read the agenda before the delivery loop sends the overdue reminder.
+        self.app.receive(self.chat, "/agenda", "agenda")
+        with store.connect(self.app.path) as db:
+            reply = db.execute("SELECT body FROM outbox WHERE id='agenda'").fetchone()[0]
+        lines = reply.splitlines()
+        self.assertEqual(len(lines), 40)
+        self.assertIn("overdue", lines[0])
+        self.assertIn("upcoming", lines[1])
+        self.assertIn("history-00", lines[2])
+        self.assertIn("history-37", lines[-1])
+        self.assertNotIn("other-chat", reply)
+
     def test_persona_recall_correction_forget_and_chat_isolation(self):
         (self.home / "persona.md").write_text("少用反问句。", encoding="utf-8")
         self.say("/remember 饮品=乌龙茶")
