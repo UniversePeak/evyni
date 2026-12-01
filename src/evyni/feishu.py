@@ -118,16 +118,16 @@ def run(app):
     )
     stopped = Event()
 
-    def worker():
+    def worker(process):
         while not stopped.is_set():
             try:
-                drain(app, send)
+                process()
             except (sqlite3.OperationalError, RuntimeError, OSError) as exc:
                 logger.error("Feishu worker will retry (%s)", type(exc).__name__)
             stopped.wait(1)
 
-    thread = Thread(target=worker, daemon=True)
-    thread.start()
+    for process in (lambda: drain(app, send), lambda: tick(app, "feishu", send)):
+        Thread(target=worker, args=(process,), daemon=True).start()
     try:
         lark.ws.Client(app_id, secret, event_handler=handler).start()
     finally:
